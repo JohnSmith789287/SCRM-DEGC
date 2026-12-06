@@ -112,7 +112,7 @@ In the manuscript's MVTec AD experiment with the trained model, reference-edge p
 
 ## Acknowledgment
 
-The reference-residual feature-synthesis formulation builds upon the open-source discriminative anomaly detection paradigm of SimpleNet and CRAS. All SCRM, lossless edge pre-caching, DEGC, and evaluation utilities in this repository are implemented cleanly as standalone PyTorch modules.
+The training pipeline follows the discriminative feature-synthesis approach of SimpleNet. The class-reference residual formulation and distance-guided anomaly synthesis draw on earlier work by Qiyu Chen and colleagues. [Published source](https://doi.org/10.1109/TII.2025.3575122)
 
 ## Citation
 
