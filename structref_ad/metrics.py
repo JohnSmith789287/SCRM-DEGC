@@ -7,6 +7,12 @@ import numpy as np
 from scipy import ndimage
 
 
+def _trapz(y: np.ndarray, x: np.ndarray) -> float:
+    if hasattr(np, "trapezoid"):
+        return float(np.trapezoid(y, x))
+    return float(np.trapz(y, x))
+
+
 def image_metrics(target: np.ndarray, score: np.ndarray) -> Dict[str, Optional[float]]:
     y = np.asarray(target, dtype=bool).reshape(-1)
     s = np.asarray(score, dtype=np.float64).reshape(-1)
@@ -22,7 +28,7 @@ def image_metrics(target: np.ndarray, score: np.ndarray) -> Dict[str, Optional[f
     tp = np.cumsum(y[order], dtype=np.int64)[end]
     fp = (end + 1) - tp
     recall = tp / pos
-    auroc = float(np.trapz(np.r_[0.0, recall], np.r_[0.0, fp / neg]))
+    auroc = _trapz(np.r_[0.0, recall], np.r_[0.0, fp / neg])
     ap = float(np.sum(np.diff(np.r_[0.0, recall]) * (tp / (end + 1))))
     return {"I-AUROC": auroc, "I-AP": ap}
 
@@ -77,7 +83,7 @@ def pixel_metrics(
     tpr = np.r_[0.0, recall]
     pro = np.r_[0.0, region_overlap]
 
-    auroc = float(np.trapz(tpr, fpr))
+    auroc = _trapz(tpr, fpr)
     ap = float(np.sum(np.diff(np.r_[0.0, recall]) * precision))
 
     selected = fpr <= max_fpr
@@ -88,6 +94,6 @@ def pixel_metrics(
         at_cutoff = y_pro[-1] + (right_y - y_pro[-1]) * (max_fpr - x[-1]) / (right_x - x[-1])
         x = np.r_[x, max_fpr]
         y_pro = np.r_[y_pro, at_cutoff]
-    aupro = float(np.trapz(y_pro, x) / max_fpr)
+    aupro = _trapz(y_pro, x) / max_fpr
 
     return {"P-AUROC": auroc, "P-AP": ap, "AUPRO": aupro}

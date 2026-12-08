@@ -1,4 +1,4 @@
-"""Single-image FP32 throughput, latency, and GPU memory benchmark (Section 4.7)."""
+"""Single-image FP32 throughput, latency, and peak allocated VRAM profiler for StructRef-AD."""
 from __future__ import annotations
 
 import argparse
@@ -7,17 +7,22 @@ import time
 import numpy as np
 import torch
 
-from scrm_degc import (
-    SCRMDEGCModel,
-    SCRMMatcher,
+from structref_ad import (
+    VARIANTS,
+    EdgePCASCRMMatcher,
+    StructRefADModel,
+    StructuralExemplarBank,
     build_frozen_backbone,
+    compute_global_descriptor,
     patch_scores_to_anomaly_maps,
 )
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variant", type=str, choices=VARIANTS, default="full")
     parser.add_argument("--num-classes", type=int, default=15)
+    parser.add_argument("--exemplars-per-class", type=int, default=4)
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--runs", type=int, default=100)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -27,16 +32,19 @@ def parse_args() -> argparse.Namespace:
 
 def profile_mode(
     extractor,
-    model: SCRMDEGCModel,
+    model: StructRefADModel,
+    bank: StructuralExemplarBank,
     device: torch.device,
     use_edge_cache: bool,
     warmup: int,
     runs: int,
 ) -> dict:
-    references = model.references
-    assert references is not None
-    matcher = SCRMMatcher.fit(references=references, use_edge_cache=use_edge_cache)
-    model.set_references(references, matcher)
+    matcher = None
+    if model.use_scrm:
+        matcher = EdgePCASCRMMatcher.fit(exemplars=bank.exemplars, use_edge_cache=use_edge_cache)
+    model.set_bank(bank if model.use_exemplars else None, matcher)
+    model.eval()
+    model.build_adapted_exemplar_cache()
 
     sample = torch.randn(1, 3, 288, 288)
     if device.type == "cuda":
@@ -74,7 +82,7 @@ def profile_mode(
         "p95_ms": float(np.percentile(latencies_ms, 95)),
         "fps": float(runs / total_elapsed),
         "peak_alloc_mib": float(peak_mib),
-        "edge_cache_mib": matcher.cache_bytes() / (1024 ** 2),
+        "edge_cache_mib": 0.0 if matcher is None else matcher.cache_bytes() / (1024 ** 2),
     }
 
 
@@ -85,17 +93,30 @@ def main() -> int:
     device = torch.device(args.device)
 
     extractor = build_frozen_backbone(device=device, weights_path=args.backbone_weights)
-    model = SCRMDEGCModel.from_variant("full").to(device).eval()
-    references = torch.randn(args.num_classes, 36 * 36, 1536, device=device)
-    model.set_references(references, None)
+    model = StructRefADModel.from_variant(args.variant).to(device).eval()
 
-    for use_cache in (False, True):
-        res = profile_mode(extractor, model, device, use_cache, args.warmup, args.runs)
-        label = "Cached & batched" if use_cache else "Uncached"
+    total_slots = args.num_classes * args.exemplars_per_class
+    exemplars = torch.randn(total_slots, 36 * 36, 1536, device=device)
+    descriptors = compute_global_descriptor(exemplars)
+    slot_class_ids = torch.arange(args.num_classes, device=device).repeat_interleave(args.exemplars_per_class)
+    slot_sample_ids = torch.arange(total_slots, device=device)
+    bank = StructuralExemplarBank(
+        exemplars=exemplars,
+        descriptors=descriptors,
+        slot_class_ids=slot_class_ids,
+        slot_sample_ids=slot_sample_ids,
+        num_classes=args.num_classes,
+        exemplars_per_class=args.exemplars_per_class,
+    )
+
+    modes = (False, True) if model.use_scrm else (False,)
+    for use_cache in modes:
+        res = profile_mode(extractor, model, bank, device, use_cache, args.warmup, args.runs)
+        label = f"{args.variant} (cached)" if use_cache else f"{args.variant} (uncached)"
         print(
-            f"{label:18s} | median={res['median_ms']:6.2f} ms | p95={res['p95_ms']:6.2f} ms | "
+            f"{label:22s} | median={res['median_ms']:6.2f} ms | p95={res['p95_ms']:6.2f} ms | "
             f"FPS={res['fps']:6.2f} | peak_mem={res['peak_alloc_mib']:6.2f} MiB | "
-            f"cache={res['edge_cache_mib']:5.2f} MiB"
+            f"cache={res['edge_cache_mib']:6.2f} MiB"
         )
     return 0
 

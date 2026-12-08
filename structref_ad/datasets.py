@@ -1,4 +1,4 @@
-"""Multi-class industrial anomaly detection dataset loaders and perturbations."""
+"""Multi-class industrial anomaly detection dataset loaders, perturbations, and clean mask decoding."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,7 +6,6 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
-import torch
 from torch.utils.data import Dataset
 from torchvision import transforms
 from torchvision.transforms import InterpolationMode
@@ -35,6 +34,7 @@ DATASET_CLASSES: Dict[str, Tuple[str, ...]] = {
 }
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+MASK_MODES = ("nearest", "legacy_bilinear_int")
 
 
 def image_transforms(resize: int = 329, crop: int = 288) -> transforms.Compose:
@@ -48,10 +48,13 @@ def image_transforms(resize: int = 329, crop: int = 288) -> transforms.Compose:
     )
 
 
-def mask_transforms(resize: int = 329, crop: int = 288) -> transforms.Compose:
+def mask_transforms(resize: int = 329, crop: int = 288, mask_mode: str = "nearest") -> transforms.Compose:
+    if mask_mode not in MASK_MODES:
+        raise ValueError(f"Unsupported mask_mode {mask_mode!r}; expected one of {MASK_MODES}")
+    interp = InterpolationMode.NEAREST if mask_mode == "nearest" else InterpolationMode.BILINEAR
     return transforms.Compose(
         [
-            transforms.Resize((resize, resize), interpolation=InterpolationMode.BILINEAR),
+            transforms.Resize((resize, resize), interpolation=interp),
             transforms.CenterCrop(crop),
             transforms.ToTensor(),
         ]
@@ -97,6 +100,7 @@ def scan_industrial_dataset(
         for img_path in train_imgs:
             train_rows.append(
                 {
+                    "global_id": len(train_rows),
                     "category": cat,
                     "relative_path": img_path.relative_to(root_path).as_posix(),
                     "label": 0,
@@ -119,6 +123,7 @@ def scan_industrial_dataset(
                         raise FileNotFoundError(f"Missing ground-truth mask for {img_path} in {gt_dir}")
                 test_rows.append(
                     {
+                        "global_id": len(test_rows),
                         "category": cat,
                         "relative_path": img_path.relative_to(root_path).as_posix(),
                         "label": 0 if is_normal else 1,
@@ -136,7 +141,7 @@ def apply_perturbation(
     sample_index: int,
     seed: int = 0,
 ) -> Tuple[Image.Image, Optional[Image.Image]]:
-    """Apply deterministic industrial imaging perturbations (Section 4.8)."""
+    """Apply deterministic industrial imaging perturbations."""
     if perturbation in ("none", "", None):
         return image, mask
 
@@ -193,6 +198,7 @@ class IndustrialImageDataset(Dataset):
 
     def __getitem__(self, index: int) -> Dict[str, object]:
         row = self.rows[index]
+        global_id = int(row.get("global_id", index))
         with Image.open(self.root / str(row["relative_path"])) as im:
             rgb = im.convert("RGB")
             if self.perturbation != "none":
@@ -201,6 +207,7 @@ class IndustrialImageDataset(Dataset):
         return {
             "image": tensor,
             "index": index,
+            "sample_id": global_id,
             "class_id": self.class_to_idx[str(row["category"])],
             "label": int(row["label"]),
         }
@@ -214,13 +221,19 @@ def load_ground_truth_mask(
     crop: int = 288,
     perturbation: str = "none",
     seed: int = 0,
+    mask_mode: str = "nearest",
 ) -> np.ndarray:
-    """Decode binary pixel mask in the [crop, crop] evaluation field of view."""
+    """Decode binary pixel mask in the [crop, crop] evaluation field of view.
+
+    Default 'nearest' preserves thin defect masks cleanly without bilinear integer truncation.
+    """
     if not int(row["label"]) or row["mask"] is None:
         return np.zeros((crop, crop), dtype=bool)
     with Image.open(Path(root) / str(row["mask"])) as im:
         mask_l = im.convert("L")
         if perturbation == "rotation":
             _, mask_l = apply_perturbation(mask_l, mask_l, perturbation, sample_index, seed)
-        transformed = mask_transforms(resize=resize, crop=crop)(mask_l).numpy().astype(int).reshape(crop, crop)
-        return transformed > 0
+        t = mask_transforms(resize=resize, crop=crop, mask_mode=mask_mode)(mask_l).numpy().reshape(crop, crop)
+        if mask_mode == "nearest":
+            return t > 0.0
+        return t.astype(int) > 0
